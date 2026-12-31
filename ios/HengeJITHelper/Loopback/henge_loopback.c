@@ -29,6 +29,7 @@ static unsigned next_session;
 static int sock = -1;
 static pthread_t thread;
 static atomic_bool running;
+static atomic_int reflected;
 
 static void hash2(uint8_t out[32], const void *a, size_t an, const void *b, size_t bn) {
     blake2s_state s;
@@ -185,6 +186,7 @@ static size_t transport(const uint8_t *m, size_t n, uint8_t *out) {
     put32(out + 8, (uint32_t)s->counter);
     put32(out + 12, (uint32_t)(s->counter >> 32));
     seal(out + 16, s->send, s->counter++, NULL, 0, plain, len);
+    atomic_fetch_add(&reflected, 1);
     return len + 32;
 }
 
@@ -222,6 +224,7 @@ int henge_loopback_start(void) {
     }
     sock = fd;
     memset(sessions, 0, sizeof sessions);
+    atomic_store(&reflected, 0);
     atomic_store(&running, true);
     int err = pthread_create(&thread, NULL, serve, NULL);
     if (err) {
@@ -238,6 +241,8 @@ void henge_loopback_stop(void) {
     close(sock);
     sock = -1;
 }
+
+int henge_loopback_reflected(void) { return atomic_load(&reflected); }
 
 bool henge_loopback_wait(int seconds) {
     time_t end = time(NULL) + seconds;

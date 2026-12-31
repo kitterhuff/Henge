@@ -42,16 +42,26 @@ enum RSDPortScanner {
                     close(fd)
                 }
             }
-            _ = poll(&fds, nfds_t(fds.count), waitMs)
-            for p in fds {
-                if p.revents & Int16(POLLOUT) != 0 {
+            // poll returns at the first socket that is ready, usually a closed port's refusal, so keep polling until
+            // every port in the batch has answered or the time is up.
+            let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(waitMs) * 1_000_000
+            var waiting = fds.count
+            while waiting > 0 {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= deadline { break }
+                if poll(&fds, nfds_t(fds.count), Int32((deadline - now) / 1_000_000) + 1) <= 0 { break }
+                for i in fds.indices where fds[i].fd >= 0 && fds[i].revents != 0 {
                     var err: Int32 = 0
                     var len = socklen_t(MemoryLayout<Int32>.size)
-                    getsockopt(p.fd, SOL_SOCKET, SO_ERROR, &err, &len)
-                    if err == 0, let port = portFor[p.fd], !known.contains(port) { open.append(port) }
+                    getsockopt(fds[i].fd, SOL_SOCKET, SO_ERROR, &err, &len)
+                    if err == 0, fds[i].revents & Int16(POLLOUT) != 0, let port = portFor[fds[i].fd],
+                       !known.contains(port) { open.append(port) }
+                    close(fds[i].fd)
+                    fds[i].fd = -1 // poll ignores it from now on
+                    waiting -= 1
                 }
-                close(p.fd)
             }
+            for p in fds where p.fd >= 0 { close(p.fd) }
         }
         return open
     }

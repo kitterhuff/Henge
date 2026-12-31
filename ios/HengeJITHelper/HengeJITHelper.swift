@@ -19,14 +19,13 @@ private enum HengeJITWork {
         var configuration = StikJIT.Configuration.default
         /// Appended to the reply so Henge's log shows how the port was chosen.
         var portNote = ""
-        var needsScan = false
         if let rsdPort = request.rsdPort {
             configuration.rsdPort = rsdPort
         } else if request.operation != .resetDDI {
             // Henge found no advertised port. StikJIT's 49152 is closed when the device picked another at boot.
             let lookup = RSDPortResolver.resolve()
             NSLog("[HengeJIT] RemotePairing port: %@", lookup.detail)
-            if let port = lookup.port { configuration.rsdPort = port } else { needsScan = true }
+            if let port = lookup.port { configuration.rsdPort = port }
             portNote = " [helper port lookup: \(lookup.detail); using \(configuration.rsdPort)]"
         }
 
@@ -45,14 +44,10 @@ private enum HengeJITWork {
             let pairingURL = root.appendingPathComponent("pairingFile-\(UUID().uuidString).plist")
             try pairingData.write(to: pairingURL, options: .atomic)
             defer { try? manager.removeItem(at: pairingURL) }
-            if needsScan {
-                if let port = findRSDPort(pairingFile: pairingURL, base: configuration) {
-                    configuration.rsdPort = port
-                    portNote += " [port scan: using \(port)]"
-                } else {
-                    portNote += " [port scan: no RemotePairing port found]"
-                }
-            }
+            // An advertised port can be stale, so try it and search the others when it does not answer.
+            let search = findRSDPort(first: configuration.rsdPort, pairingFile: pairingURL, base: configuration)
+            if let port = search.port { configuration.rsdPort = port }
+            portNote += " [port search: \(search.detail)] [loopback: \(henge_loopback_reflected()) packets]"
 
             switch request.operation {
             case .prepare:
@@ -99,22 +94,33 @@ private enum HengeJITWork {
 
     private static let lastPortKey = "henge.lastRSDPort"
 
-    /// The last port that worked, then every open port in iOS's range, each probed with a real StikJIT call.
-    /// The port changes at each reboot of the device, so a stale remembered one just falls through to the scan.
-    private static func findRSDPort(pairingFile: URL, base: StikJIT.Configuration) -> UInt16? {
+    /// The advertised port, then the last one that worked, then every open port in iOS's range, each probed with a
+    /// real StikJIT call. The port changes at each reboot of the device.
+    private static func findRSDPort(first: UInt16, pairingFile: URL,
+                                    base: StikJIT.Configuration) -> (port: UInt16?, detail: String) {
+        var firstError = ""
         func works(_ port: UInt16) -> Bool {
             var probe = base
             probe.rsdPort = port
-            probe.connectionTimeout = 2
-            return (try? StikJIT.isDDIMounted(pairingFile: pairingFile, configuration: probe)) != nil
+            probe.connectionTimeout = 3
+            do {
+                _ = try StikJIT.isDDIMounted(pairingFile: pairingFile, configuration: probe)
+                UserDefaults.standard.set(Int(port), forKey: lastPortKey)
+                return true
+            } catch {
+                if firstError.isEmpty { firstError = error.localizedDescription }
+                return false
+            }
         }
+        if works(first) { return (first, "\(first) answered") }
         let last = UInt16(exactly: UserDefaults.standard.integer(forKey: lastPortKey)) ?? 0
-        if last != 0, works(last) { return last }
-        let open = RSDPortScanner.openPorts(host: base.deviceAddress)
-        NSLog("[HengeJIT] open ports: %@", open.map(String.init).joined(separator: ","))
-        guard let port = open.first(where: works) else { return nil }
-        UserDefaults.standard.set(Int(port), forKey: lastPortKey)
-        return port
+        if last != 0, last != first, works(last) { return (last, "\(first) failed, \(last) answered") }
+        let open = RSDPortScanner.openPorts(host: base.deviceAddress, batch: 256, waitMs: 300)
+        let list = open.prefix(12).map(String.init).joined(separator: ",")
+        if let port = open.first(where: { $0 != first && $0 != last && works($0) }) {
+            return (port, "\(first) failed, open ports [\(list)], \(port) answered")
+        }
+        return (nil, "\(first) failed (\(firstError)); open ports [\(list)], none answered")
     }
 }
 
