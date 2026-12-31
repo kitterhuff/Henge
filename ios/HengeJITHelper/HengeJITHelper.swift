@@ -29,6 +29,15 @@ private enum HengeJITWork {
             portNote = " [helper port lookup: \(lookup.detail); using \(configuration.rsdPort)]"
         }
 
+        // Answer the WireGuard app ourselves (Henge.conf). It has to be this process, not Henge: the debugger
+        // stops Henge, and the packets that resume it travel through this tunnel. Stopped when the request ends.
+        if request.operation != .resetDDI {
+            let failure = henge_loopback_start()
+            if failure != 0 { portNote += " [loopback: port 51820 unavailable, errno \(failure)]" }
+            if !henge_loopback_wait(25) { portNote += " [loopback: nothing answered at 10.7.0.1]" }
+        }
+        defer { henge_loopback_stop() }
+
         do {
             try manager.createDirectory(at: root, withIntermediateDirectories: true)
             if request.operation == .resetDDI {
